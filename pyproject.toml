@@ -1,0 +1,13 @@
+[project]
+name = "vectorstore"
+version = "0.1.0"
+description = "Local Qdrant + OpenAI embeddings with an MCP bridge for Cursor"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=1.2.0",
+  "openai>=1.50.0",
+  "qdrant-client>=1.18,<2",
+  "python-dotenv>=1.0.1",
+  "tiktoken>=0.7.0",
+  "fastembed>=0.8.0",
+]

@@ -1,0 +1,129 @@
+# Retrieval quality eval set for ~/VectorStore.
+#
+# Each case: a realistic query, the collection it should be answered from,
+# and substrings expected in the `path` (or `source`) of the top-K hits.
+# A case passes if ANY expected substring appears in ANY of the top-K hits.
+#
+# Run: vs eval          (K defaults to 5)
+#      vs eval --k 3    (stricter)
+#
+# Keep queries honest: phrase them the way you or the agent actually ask.
+
+cases:
+  # --- code: infra -----------------------------------------------------------
+  - query: "gpu-build nodepool"
+    collection: infra
+    expect: ["gpu-build-nodepool"]
+  - query: "jupyter analytics helm template"
+    collection: infra
+    expect: ["jupyter"]   # jupyter.yaml.tpl or the jupyterhub.tf release — both correct
+  - query: "developers IAM identities"
+    collection: infra
+    expect: ["identities/developers"]
+  - query: "pdfguru stage frontend distribution"
+    collection: infra
+    expect: ["stage/frontend/pdfguru"]
+  - query: "karpenter gpu nodepool analytics"
+    collection: infra
+    env: prod
+    expect: ["analytics/manifests/templates/karpenter"]
+  - query: "route53 dns zones"
+    collection: infra
+    expect: ["route53"]
+
+  # --- code: gitops / github-actions / e2e / services -------------------------
+  - query: "backoffice-api production values"
+    collection: gitops
+    expect: ["backoffice-api"]
+  - query: "docker image build action"
+    collection: github-actions
+    expect: ["build/docker-image"]
+  - query: "funnel purchase tests"
+    collection: pdfguru-automation
+    expect: ["funnels"]
+  - query: "company brain service"
+    collection: services-meta
+    expect: ["company-brain"]
+
+  # --- docs: karpenter --------------------------------------------------------
+  - query: "nodepool disruption consolidation budget"
+    collection: docs-karpenter
+    expect: ["disruption"]
+  - query: "ec2nodeclass ami selector"
+    collection: docs-karpenter
+    expect: ["nodeclasses", "managing-amis"]   # amiSelectorTerms covered in both
+
+  # --- docs: k8s (+ addons) ---------------------------------------------------
+  - query: "pod topology spread constraints"
+    collection: docs-k8s
+    expect: ["topology-spread"]
+  - query: "alb ingress annotations listen ports"
+    collection: docs-k8s
+    expect: ["aws-load-balancer-controller"]
+  - query: "letsencrypt acme clusterissuer"
+    collection: docs-k8s
+    expect: ["cert-manager"]
+  - query: "external-dns route53 policy"
+    collection: docs-k8s
+    expect: ["external-dns"]
+
+  # --- docs: argocd -----------------------------------------------------------
+  - query: "app of apps cluster bootstrapping"
+    collection: docs-argocd
+    expect: ["cluster-bootstrapping"]
+  - query: "sync waves ordering"
+    collection: docs-argocd
+    expect: ["sync-waves"]
+
+  # --- docs: terraform / terramate --------------------------------------------
+  - query: "aws_s3_bucket resource"
+    collection: docs-terraform
+    expect: ["s3_bucket"]
+  - query: "terramate generate_hcl stack"
+    collection: docs-terraform
+    expect: ["terramate"]
+
+  # --- docs: docker ------------------------------------------------------------
+  - query: "pin versions in apt-get install"
+    collection: docs-docker
+    expect: ["DL3008"]
+  - query: "dockerfile build best practices"
+    collection: docs-docker
+    expect: ["best-practices", "multi-stage", "image_best"]
+
+  # --- docs: github actions -----------------------------------------------------
+  - query: "hardcoded credentials in workflow"
+    collection: docs-github-actions
+    expect: ["actionlint", "security"]
+  - query: "cache dependencies to speed up workflows"
+    collection: docs-github-actions
+    expect: ["cach"]
+
+  # --- docs: aws ----------------------------------------------------------------
+  - query: "pod identity vs irsa"
+    collection: docs-aws
+    expect: ["iam", "multiaccount", "pod-identities"]
+  - query: "eksctl cluster config file"
+    collection: docs-aws
+    expect: ["eksctl"]
+
+  # --- docs: observability --------------------------------------------------------
+  - query: "vmagent remote write"
+    collection: docs-observability
+    expect: ["vmagent"]
+  - query: "provision dashboards from files"
+    collection: docs-observability
+    expect: ["provisioning"]
+  - query: "alertmanager inhibition rules"
+    collection: docs-observability
+    expect: ["alertmanager"]
+
+  # --- docs: helm -----------------------------------------------------------------
+  - query: "chart hooks pre-install"
+    collection: docs-helm
+    expect: ["hook"]
+
+  # --- knowledge --------------------------------------------------------------------
+  - query: "vectorstore incremental manifest refresh"
+    collection: knowledge
+    expect: ["vectorstore"]

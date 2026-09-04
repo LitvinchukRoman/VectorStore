@@ -1,0 +1,17 @@
+.env
+qdrant_storage/
+.manifests/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+uv.lock
+
+# IDE
+.idea/
+*.swp
+
+# Cloned upstream doc mirrors (managed by docs/refresh.sh, not versioned here)
+docs/*
+!docs/README.md
+!docs/refresh.sh
