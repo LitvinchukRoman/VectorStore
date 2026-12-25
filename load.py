@@ -23,7 +23,9 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import fcntl
 import json
+import os
 import subprocess
 import sys
 import time
@@ -35,14 +37,15 @@ from qdrant_client.models import PointIdsList, PointStruct
 from vstore import (
     DELETE_BATCH, DEFAULT_COLLECTION, DIM, EMBED_BATCH, MANIFEST_DIR, MODEL,
     UPSERT_BATCH, build_chunks, embed_dense, embed_sparse, ensure_collection,
-    iter_batches, qdrant, stable_id,
+    iter_batches, qdrant, require_qdrant, stable_id,
 )
+from vslog import LOG_DIR, log_error, log_event, set_state
 
 # Bump when chunking / header / payload logic changes: forces re-embed on next run.
 CHUNKER_VERSION = 2
 
 EXTENSIONS = {
-    ".md", ".markdown", ".txt", ".rst", ".adoc", ".asciidoc",
+    ".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".asciidoc",
     ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".java", ".rb", ".php",
     ".sh", ".bash", ".zsh",
     ".tf", ".hcl", ".tm.hcl",
@@ -58,6 +61,8 @@ ALWAYS_IGNORE_DIRS = {
     ".terraform", ".terragrunt-cache",
     # bundler output; committed in GitHub Actions repos but pure noise
     "dist",
+    # second checkouts of the same repo: every file would be indexed twice
+    ".worktrees",
 }
 # Fallback ignores for paths NOT under a git repo (git-tracked trees use
 # `git check-ignore` instead, so a legitimately tracked `build/` dir survives).
@@ -137,20 +142,75 @@ def matches_include(p: Path, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(p.name, pat) for pat in patterns)
 
 
-def collect_files(root: Path, since_days: float | None, include: list[str]) -> list[Path]:
+def is_worktree(d: Path) -> bool:
+    """A linked git worktree: `.git` is a file pointing into another repo's
+    .git/worktrees/. (Submodules also have a .git file, but point to modules/.)"""
+    g = d / ".git"
+    try:
+        return g.is_file() and "/worktrees/" in g.read_text(errors="ignore")
+    except OSError:
+        return False
+
+
+def is_excluded(p: Path, root: Path, exclude: list[str]) -> bool:
+    """`exclude` globs match a path relative to root, or any of its parents."""
+    if not exclude:
+        return False
+    rel = p.relative_to(root)
+    return any(fnmatch.fnmatch(str(x), pat) for x in (rel, *rel.parents) for pat in exclude)
+
+
+def collect_files(root: Path, since_days: float | None, include: list[str],
+                  exclude: list[str] | None = None) -> list[Path]:
     if root.is_file():
         return [root]
     cutoff = time.time() - since_days * 86400 if since_days else None
+    exclude = exclude or []
     found: list[Path] = []
-    for p in root.rglob("*"):
-        if not p.is_file() or is_hard_ignored(p) or not looks_textual(p):
-            continue
-        if not matches_include(p, include):
-            continue
-        if cutoff is not None and p.stat().st_mtime < cutoff:
-            continue
-        found.append(p)
+    # os.walk + pruning: never descends into node_modules & co (rglob did).
+    for cur, dirs, names in os.walk(root):
+        here = Path(cur)
+        dirs[:] = sorted(d for d in dirs if d not in ALWAYS_IGNORE_DIRS
+                         and not is_excluded(here / d, root, exclude) and not is_worktree(here / d))
+        for name in names:
+            p = here / name
+            if not p.is_file() or is_hard_ignored(p.relative_to(root)) or not looks_textual(p):
+                continue
+            if not matches_include(p, include) or is_excluded(p, root, exclude):
+                continue
+            if cutoff is not None and p.stat().st_mtime < cutoff:
+                continue
+            found.append(p)
     return _filter_gitignored(found)
+
+
+def gone_from_index(manifest: dict, seen: set[str], since: float | None, include: list[str]) -> list[str]:
+    """Manifest entries whose file is no longer collected. With --include only
+    entries that match the globs are judged; with --since nothing is."""
+    if since is not None:
+        return []
+    return [k for k in manifest if k not in seen and matches_include(Path(k), include)]
+
+
+def pending(root: Path, collection: str, source: str, include: list[str], exclude: list[str]) -> dict:
+    """How far the index lags behind the disk. Reads only files whose mtime moved."""
+    manifest = load_manifest(collection, source)
+    new = changed = 0
+    seen: set[str] = set()
+    for f in collect_files(root, None, include, exclude):
+        key, prev = str(f), manifest.get(str(f))
+        if prev and prev.get("mtime") == f.stat().st_mtime:
+            seen.add(key)
+            continue
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        if looks_minified(text):
+            continue
+        seen.add(key)
+        if not prev:
+            new += 1
+        elif prev.get("md5") != hashlib.md5(text.encode("utf-8")).hexdigest():
+            changed += 1
+    return {"new": new, "changed": changed, "deleted": len(gone_from_index(manifest, seen, None, include))}
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +234,10 @@ def load_manifest(collection: str, source: str) -> dict:
 
 def save_manifest(collection: str, source: str, manifest: dict) -> None:
     MANIFEST_DIR.mkdir(exist_ok=True)
-    manifest_path(collection, source).write_text(json.dumps(manifest, indent=0, sort_keys=True))
+    mp = manifest_path(collection, source)
+    tmp = mp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(manifest, indent=0, sort_keys=True))
+    os.replace(tmp, mp)
 
 
 def delete_points(collection: str, ids: list[int]) -> None:
@@ -182,7 +245,17 @@ def delete_points(collection: str, ids: list[int]) -> None:
         qdrant.delete(collection, points_selector=PointIdsList(points=batch))
 
 
+def sync_lock():
+    """One index run at a time: the schedule, the agent hook and `git pull` hooks
+    may all start a sync. The second one waits, then finds nothing to do."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    fh = open(LOG_DIR / ".sync.lock", "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
 def main() -> int:
+    t0 = time.time()
     ap = argparse.ArgumentParser()
     ap.add_argument("path", help="File or directory to ingest")
     ap.add_argument("--collection", default=DEFAULT_COLLECTION)
@@ -190,6 +263,9 @@ def main() -> int:
     ap.add_argument("--tags", nargs="*", default=[], help="Tags attached to every chunk")
     ap.add_argument("--since", type=float, default=None, help="Only files modified within last N days")
     ap.add_argument("--include", nargs="*", default=[], help="Only files whose name matches one of these globs")
+    ap.add_argument("--exclude", nargs="*", default=[], help="Skip paths (relative to root) matching these globs")
+    ap.add_argument("--allow-mass-delete", action="store_true",
+                    help="Proceed even if more than half of the indexed files disappeared")
     ap.add_argument("--max-tokens", type=int, default=400)
     ap.add_argument("--overlap", type=int, default=50)
     ap.add_argument("--full", action="store_true", help="Ignore manifest, re-embed everything")
@@ -207,12 +283,14 @@ def main() -> int:
     print(f"→ collection={coll}  model={MODEL}  dim={DIM}  chunker=v{CHUNKER_VERSION}")
     print(f"→ root={root}  source={source}  tags={args.tags}")
 
+    require_qdrant("vs load")
     ensure_collection(coll)
 
-    manifest = {} if args.full else load_manifest(coll, source)
+    lock = None if args.dry_run else sync_lock()  # noqa: F841 — held until exit
+    manifest = load_manifest(coll, source)
     new_manifest: dict = {}
 
-    files = collect_files(root, args.since, args.include)
+    files = collect_files(root, args.since, args.include, args.exclude)
     print(f"→ files on disk: {len(files)}")
 
     to_embed: list[dict] = []   # payload dicts (text carries contextual header)
@@ -231,8 +309,8 @@ def main() -> int:
         md5 = hashlib.md5(text.encode("utf-8")).hexdigest()
         prev = manifest.get(path_key)
 
-        if prev and prev.get("md5") == md5 and prev.get("v") == CHUNKER_VERSION:
-            new_manifest[path_key] = prev
+        if not args.full and prev and prev.get("md5") == md5 and prev.get("v") == CHUNKER_VERSION:
+            new_manifest[path_key] = {**prev, "mtime": f.stat().st_mtime}
             skipped += 1
             continue
 
@@ -252,21 +330,18 @@ def main() -> int:
 
     # files in the manifest but not collected this time -> delete their points
     # (file deleted from disk OR no longer eligible, e.g. newly ignored).
-    # Only on full scans; partial scans (--since / --include) carry entries over.
-    deleted_files = 0
-    if args.since is None and not args.include:
-        seen = set(new_manifest)
-        for path_key, prev in manifest.items():
-            if path_key in seen:
-                continue
-            stale_ids += [
-                stable_id(coll, path_key, str(i))
-                for i in range(prev.get("n_chunks", 0))
-            ]
-            deleted_files += 1
-    else:
-        for path_key, prev in manifest.items():
-            new_manifest.setdefault(path_key, prev)
+    # Entries a partial scan (--since / --include) could not see are carried over.
+    gone = gone_from_index(manifest, set(new_manifest), args.since, args.include)
+    deleted_files = len(gone)
+    if deleted_files > 50 and deleted_files > len(manifest) / 2 and not args.allow_mass_delete and not args.dry_run:
+        msg = f"{deleted_files} of {len(manifest)} indexed files are missing on disk; refusing to delete them"
+        print(f"✗ {msg} (use --allow-mass-delete if this is expected)", file=sys.stderr)
+        log_event("sync", ok=False, collection=coll, source=source, error=msg)
+        return 3
+    for path_key in gone:
+        stale_ids += [stable_id(coll, path_key, str(i)) for i in range(manifest[path_key].get("n_chunks", 0))]
+    for path_key in manifest.keys() - set(gone):
+        new_manifest.setdefault(path_key, manifest[path_key])
 
     new_files = len({p["path"] for p in to_embed}) - changed
     print(f"→ unchanged: {skipped}  changed: {changed}  new: {new_files}  deleted: {deleted_files}")
@@ -294,8 +369,18 @@ def main() -> int:
 
     save_manifest(coll, source, new_manifest)
     print(f"✓ upserted {len(points)} points → '{coll}'  (manifest: {manifest_path(coll, source).name})")
+    stats = dict(files=len(files), new=new_files, changed=changed, deleted=deleted_files,
+                 chunks=len(points), secs=round(time.time() - t0, 1), via=os.environ.get("VS_VIA", "manual"))
+    # A no-change run is recorded in the state only, so the log shows real work.
+    if new_files or changed or deleted_files:
+        log_event("sync", collection=coll, source=source, **stats)
+    set_state(**{f"sync:{coll}--{source}": {"ts": time.time(), **stats}})
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as e:
+        log_error("sync", e, argv=sys.argv[1:4])
+        raise

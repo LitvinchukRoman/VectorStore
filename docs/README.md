@@ -66,6 +66,12 @@ costs $0 in OpenAI calls.
 | `docs-docker`          | docker-docs, hadolint-wiki                                                                    |
 | `docs-aws`             | aws-lambda-powertools, eks-best-practices, eksctl                                             |
 | `docs-observability`   | victoriametrics (incl. VictoriaLogs), grafana, prometheus, alertmanager                       |
+| `docs-algorithms`      | cp-algorithms, the-algorithms-python, the-algorithms-typescript                               |
+| `docs-distributed`     | distsys-class, etcd, cockroach-rfcs, redis, awesome-database-learning                         |
+| `docs-security`        | owasp-cheatsheets, owasp-asvs, bandit, eslint-plugin-security                                 |
+| `docs-typescript`      | typescript-website, nodejs                                                                    |
+| `docs-react`           | react-dev, nextjs                                                                             |
+| `docs-python`          | cpython (Doc/library)                                                                         |
 
 ## Adding a new source
 

@@ -123,6 +123,60 @@ cases:
     collection: docs-helm
     expect: ["hook"]
 
+  # --- docs: algorithms & data structures -------------------------------------------
+  - query: "dijkstra shortest path priority queue"
+    collection: docs-algorithms
+    expect: ["dijkstra"]
+  - query: "segment tree range query"
+    collection: docs-algorithms
+    expect: ["segment_tree", "segment-tree"]
+  - query: "binary search implementation"
+    collection: docs-algorithms
+    expect: ["binary_search", "binary-search"]
+
+  # --- docs: distributed systems / durability ---------------------------------------
+  - query: "raft consensus leader election log replication"
+    collection: docs-distributed
+    expect: ["cockroach", "etcd", "raft"]
+  - query: "distributed systems clocks ordering causality"
+    collection: docs-distributed
+    expect: ["distsys-class"]
+  - query: "redis persistence AOF durability"
+    collection: docs-distributed
+    expect: ["redis", "persistence"]
+  - query: "mvcc multi version concurrency control transactions"
+    collection: docs-distributed
+    expect: ["cockroach", "mvcc"]
+
+  # --- docs: application security ----------------------------------------------------
+  - query: "prevent sql injection parameterized queries"
+    collection: docs-security
+    expect: ["SQL_Injection", "Query_Parameterization"]
+  - query: "cross site scripting xss prevention"
+    collection: docs-security
+    expect: ["Cross_Site_Scripting", "XSS"]
+  - query: "json web token jwt validation"
+    collection: docs-security
+    expect: ["JSON_Web_Token", "JWT"]
+  - query: "hardcoded password insecure code python"
+    collection: docs-security
+    tag: antipatterns
+    expect: ["bandit"]
+
+  # --- docs: languages (typescript / react / python) --------------------------------
+  - query: "typescript narrowing type guards"
+    collection: docs-typescript
+    expect: ["narrowing"]
+  - query: "nodejs streams readable writable"
+    collection: docs-typescript
+    expect: ["stream"]
+  - query: "react useEffect hook synchronizing effects"
+    collection: docs-react
+    expect: ["useEffect", "synchronizing-with-effects"]
+  - query: "python asyncio event loop"
+    collection: docs-python
+    expect: ["asyncio"]
+
   # --- knowledge --------------------------------------------------------------------
   - query: "vectorstore incremental manifest refresh"
     collection: knowledge

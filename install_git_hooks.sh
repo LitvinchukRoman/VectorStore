@@ -43,10 +43,10 @@ $MARKER
 # Re-index this repo into VectorStore after every git pull/merge.
 # Incremental (md5 manifests): a no-change run is free. Runs in background
 # so it never slows down the pull.
-nohup "$HERE/sync_code.sh" "$repo" >> /tmp/vectorstore-sync.log 2>&1 &
+VS_VIA=git-pull nohup "$HERE/sync_code.sh" "$repo" >/dev/null 2>&1 &
 EOF
   chmod +x "$hook"
   echo "installed post-merge hook → $repo"
 done
 
-echo "done. Sync log: /tmp/vectorstore-sync.log"
+echo "done. Sync log: vs log sync"

@@ -18,7 +18,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 COMPOSE=(docker compose -f "$HERE/docker-compose.yaml")
 PY=(uv run --project "$HERE" python)
-VERSION="0.2.0"
+VERSION="0.3.0"
 
 # ---------- colors ----------------------------------------------------------
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -85,6 +85,9 @@ ${B}STACK${R}        ${D}lifecycle of the Qdrant container${R}
   ${CY}logs${R}               tail Qdrant logs (Ctrl+C to exit)
   ${CY}ui${R}                 open the Qdrant dashboard in your browser
   ${CY}sync${R}               run \`uv sync\` to (re)install python deps
+  ${CY}warmup${R}             preload sparse + reranker models (fast first query)
+  ${CY}autostart${R}          install/remove a login LaunchAgent that boots Qdrant
+                       ${D}[install|uninstall|status] (starts on laptop login)${R}
 
 ${B}INGEST${R}       ${D}put data into the vector store${R}
   ${CY}load${R}  ${MA}<path>${R}      bulk-ingest a file or directory (incremental: unchanged
@@ -94,23 +97,41 @@ ${B}INGEST${R}       ${D}put data into the vector store${R}
                        ${D}(sources live in docs/refresh.sh; no args = all)${R}
   ${CY}watch${R} ${MA}<path>${R}      ingest a path and keep re-ingesting it every N seconds
                        ${D}[--collection X] [--tags T...] [--interval 60]${R}
+  ${CY}index-chats${R}        extract Cursor chat transcripts → 'chats' collection
+                       ${D}[--project SUBSTR] [--min-chars 200] (retrieve "what did we do before")${R}
 
 ${B}USE${R}          ${D}search and write from CLI${R}
   ${CY}find${R}  ${MA}"<query>"${R}   hybrid search (dense+BM25, RRF, rerank) → pretty results
                        ${D}[--collection X] [-k 5] [--tag T] [--env E] [--src S] [--no-rerank]${R}
   ${CY}note${R}  ${MA}"<text>"${R}    save a quick self-contained note
-                       ${D}[--collection X] [--tags T...] [--source S]${R}
+                       ${D}[--tags T...] [--source S] [--supersedes ID...] [--env E]${R}
+  ${CY}retire${R} ${MA}<id> "<why>"${R} hide a wrong note that has no replacement
 
 ${B}QUALITY${R}      ${D}retrieval health${R}
-  ${CY}eval${R}               run the retrieval eval set (evalset.yaml), report recall@K
-                       ${D}[--k 5] [--no-rerank] [--only COLLECTION]${R}
+  ${CY}eval${R}               search quality benchmark: recall, MRR, latency
+                       ${D}[--compare] [--only COLLECTION] [--history] [--no-rerank]${R}
   ${CY}audit${R}              near-duplicate report for knowledge (memory GC helper)
-                       ${D}[--collection knowledge] [--threshold 0.9]${R}
+                       ${D}[--threshold 0.9] | --stale [--days 30] (temporary state, broken paths)${R}
+  ${CY}impact${R}             is the store useful? share of searches whose notes the agent used
+                       ${D}[--weeks 12] (passive: reads chats + query log, costs nothing)${R}
+  ${CY}doctor${R}             health report: backup, index lag, latency, errors, benchmarks
+  ${CY}log${R}   ${MA}[kind]${R}      what happened: find|store|sync|backup|eval|impact|maintain|errors
+                       ${D}[-n 20] [--json] [--trace]${R}
+  ${CY}mine${R}               mine the query log → eval candidates + retrieval gaps
+                       ${D}[--min-count 2] [--max 25] [--append]${R}
+
+${B}SECURITY${R}     ${D}repo safety gate (the DevOps script)${R}
+  ${CY}scan${R}  ${MA}[path]${R}      deep security scan (gitleaks + trivy + semgrep) → PASS/FAIL
+                       ${D}[--fail-on critical|high|medium] [--strict] [--explain] [--json] [--install]${R}
 
 ${B}ADMIN${R}        ${D}collections / cleanup${R}
   ${CY}ls${R}                 list collections with point counts + status
   ${CY}drop${R}  ${MA}<name>${R}      delete a collection ${D}[--yes to skip prompt]${R}
   ${CY}sync-code${R}          incremental re-index of all code repos (cheap, manifest-based)
+  ${CY}backup${R}             save all notes to iCloud Drive/Backups/VectorStore ${D}[--list]${R}
+  ${CY}restore${R} ${MA}<file|latest>${R}  restore notes ${D}--collection X [--missing-only] [--yes]${R}
+  ${CY}maintain${R}           run whatever is due: sync, backup, impact, docs, log cleanup
+                       ${D}[--force JOB] | install | uninstall | status (hourly schedule)${R}
   ${CY}hooks-install${R}      install git post-merge hooks that auto-run sync-code
 
 ${B}META${R}
@@ -355,12 +376,208 @@ ${B}Followup${R}
   Re-ingest with: vs load <path> --collection <name> [--tags ...]
 EOF
 ;;
+    scan) cat <<EOF
+${B}vs scan${R} ${MA}[path]${R} — local security gate for a repository
+
+  Walk into any repo, run one command, get a professional ${B}PASS/FAIL${R} verdict on
+  whether it is safe to ship. A local twin of a CI security gate.
+  Orchestrates three scanners:
+
+    ${CY}gitleaks${R}   committed secrets (tokens, keys, passwords) — always a hard fail
+    ${CY}trivy${R}      dependency CVEs + IaC misconfig + secrets + licenses
+    ${CY}semgrep${R}    deep SAST: dangerous constructs / OWASP antipatterns
+
+  Each tool resolves to: local binary → ${YE}uvx${R} (semgrep) → docker image. Missing
+  tools are skipped (not failed), so it works on a fresh machine and gets deeper
+  as you install more. Exit code 0=PASS, 1=FAIL, 2=error — drops into CI as-is.
+
+${B}Options${R}
+  ${CY}--fail-on${R} ${MA}LEVEL${R}    min severity that fails the gate: critical|high|medium ${D}(default high)${R}
+  ${CY}--strict${R}         also fail on medium / semgrep WARNING
+  ${CY}--explain${R}        print every finding, not just the worst 12
+  ${CY}--json${R}           machine-readable report to stdout (for CI)
+  ${CY}--install${R}        brew/uv-install the missing native scanners and exit
+  ${CY}--no-gitleaks${R} / ${CY}--no-trivy${R} / ${CY}--no-semgrep${R}   disable one scanner
+
+${B}Examples${R}
+  ${D}# New repo triage: can I trust this code?${R}
+  cd ~/some-cloned-repo && vs scan
+
+  ${D}# Strictest gate before importing a dependency-heavy project${R}
+  vs scan --strict --explain
+
+  ${D}# CI usage${R}
+  vs scan --fail-on critical --json > scan.json || echo "gate failed"
+
+${B}First run${R}
+  trivy downloads its vuln DB and semgrep fetches rule packs (network, cached
+  after). Install the fast path once: ${YE}vs scan --install${R}
+EOF
+;;
+    doctor) cat <<EOF
+${B}vs doctor${R} — health + state report
+
+  One glance to know the store is healthy: Qdrant up/down, every collection's
+  point count + status, registry drift (expected-but-absent collections), empty
+  collections, memory-hygiene hints, and manifest freshness.
+
+${B}Example${R}
+  vs doctor
+
+${B}Reads as${R}
+  Qdrant UP → table of collections → totals → ⚠ absent/empty → hygiene + manifest age.
+  Exit 1 if Qdrant is down.
+
+${B}See also${R}
+  vs ls (bare list), vs audit (dedup), vs eval (retrieval recall@K)
+EOF
+;;
+    autostart) cat <<EOF
+${B}vs autostart${R} [${MA}install|uninstall|status${R}] — boot Qdrant at login
+
+  Installs a macOS LaunchAgent (${YE}com.vectorstore.up${R}, RunAtLoad) that runs
+  ${D}autostart/vs-up-boot.sh${R} at every login: launches Docker Desktop if the daemon
+  is down, waits for it, then \`docker compose up -d\`. Idempotent and fail-open.
+  A Cursor \`workspaceOpen\` hook calls the same script as a fallback when you open
+  a project, so the store is up before you need it.
+
+${B}Subcommands${R}
+  ${CY}install${R}     write + load the LaunchAgent ${D}(default)${R}
+  ${CY}uninstall${R}   unload + remove it
+  ${CY}status${R}      show whether it is installed/loaded
+
+${B}Examples${R}
+  vs autostart install
+  vs autostart status
+  bash ~/VectorStore/autostart/vs-up-boot.sh   ${D}# run it once by hand${R}
+
+${B}Log${R}
+  /tmp/vectorstore-autostart.log
+EOF
+;;
     help|"") _help_main ;;
     version) printf 'vs %s\n' "$VERSION" ;;
     *)
       printf '%sunknown command:%s %s\n\n' "$RD" "$R" "$cmd"
       _help_main
       return 2
+      ;;
+  esac
+}
+
+# ---------- chat indexing ---------------------------------------------------
+_index_chats() {
+  # 1) extract Cursor transcripts -> ~/.cache/vectorstore-chats/*.md
+  # 2) incrementally load them into the `chats` collection (reuses load.py)
+  local staging="$HOME/.vectorstore/chats"
+  "${PY[@]}" "$HERE/chat_index.py" "$@" || return $?
+  if compgen -G "$staging/*.md" >/dev/null 2>&1; then
+    "${PY[@]}" "$HERE/load.py" "$staging" --collection chats --tags chat --source chats
+  else
+    echo "no chats extracted — nothing to index."
+  fi
+}
+
+# ---------- autostart (login LaunchAgent) -----------------------------------
+_autostart() {
+  local action="${1:-install}"
+  local label="com.vectorstore.up"
+  local plist="$HOME/Library/LaunchAgents/${label}.plist"
+  local boot="$HERE/autostart/vs-up-boot.sh"
+  local uid; uid="$(id -u)"
+  case "$action" in
+    install)
+      if [[ ! -x "$boot" ]]; then
+        printf '%sboot script missing/not executable:%s %s\n' "$RD" "$R" "$boot"; return 1
+      fi
+      mkdir -p "$HOME/Library/LaunchAgents"
+      cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>${boot}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/tmp/vectorstore-autostart.out</string>
+  <key>StandardErrorPath</key><string>/tmp/vectorstore-autostart.err</string>
+</dict>
+</plist>
+PLIST
+      launchctl bootout "gui/${uid}/${label}" 2>/dev/null || true
+      launchctl bootstrap "gui/${uid}" "$plist" && launchctl enable "gui/${uid}/${label}"
+      printf '%s✓ installed%s LaunchAgent %s (RunAtLoad)\n' "$GR" "$R" "$label"
+      printf '  %splist:%s %s\n  %sboot: %s %s\n' "$D" "$R" "$plist" "$D" "$R" "$boot"
+      printf '  test now: %sbash %s%s   log: /tmp/vectorstore-autostart.log\n' "$CY" "$boot" "$R"
+      ;;
+    uninstall)
+      launchctl bootout "gui/${uid}/${label}" 2>/dev/null || true
+      rm -f "$plist"
+      printf '%s✓ removed%s LaunchAgent %s\n' "$GR" "$R" "$label"
+      ;;
+    status)
+      if [[ -f "$plist" ]]; then
+        printf '%sinstalled:%s %s\n' "$GR" "$R" "$plist"
+        launchctl print "gui/${uid}/${label}" 2>/dev/null | grep -E 'state =|runatload|program =' || true
+      else
+        printf 'not installed. Run: %svs autostart install%s\n' "$CY" "$R"
+      fi
+      ;;
+    *) printf 'usage: vs autostart [install|uninstall|status]\n'; return 2 ;;
+  esac
+}
+
+# ---------- maintain (hourly LaunchAgent) -----------------------------------
+_maintain_agent() {
+  local label="com.vectorstore.maintain" uid; uid="$(id -u)"
+  local plist="$HOME/Library/LaunchAgents/${label}.plist"
+  case "$1" in
+    install)
+      mkdir -p "$HOME/Library/LaunchAgents" "$HERE/logs"
+      cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${HERE}/.venv/bin/python</string>
+    <string>${HERE}/maintain.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>${PATH}</string>
+    <key>VS_VIA</key><string>schedule</string>
+  </dict>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>${HERE}/logs/maintain.err</string>
+</dict>
+</plist>
+PLIST
+      launchctl bootout "gui/${uid}/${label}" 2>/dev/null || true
+      launchctl bootstrap "gui/${uid}" "$plist"
+      printf '%s✓ installed%s %s (hourly). Log: vs log maintain\n' "$GR" "$R" "$label"
+      ;;
+    uninstall)
+      launchctl bootout "gui/${uid}/${label}" 2>/dev/null || true
+      rm -f "$plist"
+      printf '%s✓ removed%s %s\n' "$GR" "$R" "$label"
+      ;;
+    status)
+      if [[ -f "$plist" ]]; then
+        launchctl print "gui/${uid}/${label}" 2>/dev/null | grep -E 'state =|runs =|last exit code' || echo "installed but not loaded"
+      else
+        printf 'not installed. Run: %svs maintain install%s\n' "$CY" "$R"
+      fi
       ;;
   esac
 }
@@ -392,10 +609,22 @@ case "$cmd" in
     "${PY[@]}" "$HERE/cli.py" ls
     ;;
   eval)      "${PY[@]}" "$HERE/eval.py" "$@" ;;
+  scan)      "${PY[@]}" "$HERE/scan.py" "$@" ;;
   sync-code) "$HERE/sync_code.sh" "$@" ;;
   hooks-install) "$HERE/install_git_hooks.sh" "$@" ;;
-  find|note|ls|drop|watch|audit)
+  find|note|retire|ls|drop|watch|audit|doctor|warmup|mine|log)
              "${PY[@]}" "$HERE/cli.py" "$cmd" "$@" ;;
+  backup)    "${PY[@]}" "$HERE/backup.py" backup "$@" ;;
+  restore)   "${PY[@]}" "$HERE/backup.py" restore "$@" ;;
+  impact)    "${PY[@]}" "$HERE/impact.py" "$@" ;;
+  maintain)
+    case "${1:-}" in
+      install|uninstall|status) _maintain_agent "$1" ;;
+      *) "${PY[@]}" "$HERE/maintain.py" "$@" ;;
+    esac
+    ;;
+  index-chats) _index_chats "$@" ;;
+  autostart) _autostart "$@" ;;
 
   help|-h|--help)
     if [[ $# -gt 0 ]]; then

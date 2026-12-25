@@ -7,6 +7,10 @@ __pycache__/
 .DS_Store
 uv.lock
 
+# Query log mined by `vs mine`. Chat staging lives OUTSIDE the repo
+# (~/.vectorstore/chats) so load.py does not ignore it.
+.query_log.jsonl
+
 # IDE
 .idea/
 *.swp
@@ -15,3 +19,15 @@ uv.lock
 docs/*
 !docs/README.md
 !docs/refresh.sh
+
+# Backups of notes, structured logs, benchmark history, maintain state
+backups/
+logs/
+metrics/
+.state.json
+
+# Benchmark cases built from private notes (this repo is public)
+evalset.knowledge.yaml
+
+# Names of private repos
+sync_repos.conf

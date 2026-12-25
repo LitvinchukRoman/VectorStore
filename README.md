@@ -29,13 +29,23 @@ Dense catches meaning ("nodepool для GPU"), sparse catches exact identifiers
 | `.env.example`      | Template — copy to `.env` and put your real `OPENAI_API_KEY` there  |
 | `pyproject.toml`    | Python deps (managed by `uv`)                                       |
 | `vstore.py`         | Shared core: chunking, embeddings (dense+sparse), hybrid search, rerank |
-| `mcp_server.py`     | MCP server with `qdrant_store`, `qdrant_find`, `qdrant_list_collections` |
+| `mcp_server.py`     | MCP server with `qdrant_find`, `qdrant_store`, `qdrant_retire`, `qdrant_list_collections` |
 | `load.py`           | Incremental bulk ingester (logical chunks, contextual headers, env/kind metadata) |
-| `eval.py` + `evalset.yaml` | Retrieval quality harness — recall@K over real queries (`vs eval`) |
+| `eval.py` + `evalset*.yaml` | Search quality benchmark (`vs eval`). `evalset.knowledge.yaml` is private (gitignored) |
+| `gen_evalset.py`    | Builds the `knowledge` benchmark cases                              |
+| `impact.py`         | Does the agent use what it finds? Passive, from chats (`vs impact`) |
+| `vslog.py`          | Structured logs with rotation, metrics history (`vs log`)           |
+| `doctor.py`         | Health report (`vs doctor`)                                         |
+| `backup.py`         | Backup / restore of notes (`vs backup`, `vs restore`)               |
+| `maintain.py`       | Hourly scheduler: sync, backup, impact, docs, log cleanup (`vs maintain`) |
+| `migrate_dates.py`  | One-off: gave old notes their dates                                 |
+| `scan.py`           | Security gate — gitleaks + trivy + semgrep → PASS/FAIL verdict (`vs scan`) |
+| `sync_repos.conf`   | Which repos to index (gitignored; template: `sync_repos.example.conf`) |
 | `sync_code.sh`      | Incremental re-index of all code repos (`vs sync-code`)             |
 | `install_git_hooks.sh` | Installs git post-merge hooks that auto-run sync-code (`vs hooks-install`) |
 | `docs/refresh.sh`   | Mirrors upstream docs of DevOps tools and indexes them (`vs refresh`) |
 | `.manifests/`       | Per-source ingest manifests: md5 + chunk count per file (gitignored) |
+| `logs/` `metrics/` `backups/` | Runtime data (gitignored)                                 |
 | `qdrant_storage/`   | Qdrant data on disk (gitignored)                                    |
 
 ## Collection schema (v2, hybrid)
@@ -89,7 +99,7 @@ Then add this to `~/.cursor/mcp.json` (merge with what you already have):
 }
 ```
 
-Restart Cursor → Settings → MCP → `vectorstore` should be green with three tools.
+Restart Cursor → Settings → MCP → `vectorstore` should be green with four tools.
 
 ## Loading data
 
@@ -116,21 +126,146 @@ Chunk ids are deterministic from `(collection, path, chunk_index)`, so re-runs
 upsert in place and never duplicate. Bumping `CHUNKER_VERSION` in `load.py`
 invalidates manifests and forces a re-chunk on the next run.
 
+## Notes: dates and lifecycle
+
+Every note in `knowledge` has `created_at`, `updated_at`, `status` (`active` /
+`superseded`) and optionally `env`, `supersedes`, `superseded_by`.
+
+- The date is set on write. Search returns `id`, `created_at`, `age_days`, `status`.
+- `supersedes=[id]` (CLI: `--supersedes ID`) replaces old notes: they stop showing
+  up in search but stay in the store (`vs find --all`).
+- `qdrant_retire` / `vs retire <id> "<why>"` hides a wrong note without replacement.
+- A near-duplicate (cosine >= 0.92) is not stored; the tool returns the existing note.
+- A `verify` field in a hit = the note describes a temporary state and is older than
+  14 days: check the live system.
+
+## Backup
+
+```bash
+vs backup               # all notes → iCloud Drive/Backups/VectorStore (and ./backups)
+vs backup --list
+vs restore latest --collection knowledge --missing-only   # only notes that are gone
+vs restore latest --collection knowledge_test             # full copy to look at
+```
+
+About 1 MB per copy: text and metadata, no vectors (restore re-embeds, costs cents).
+Kept: 14 daily, 8 weekly, 12 monthly. Another folder: `VS_BACKUP_DIR`. Without iCloud
+Drive the copy stays in `./backups` and `vs doctor` warns. `.env` is never copied.
+
+## Logs
+
+```bash
+vs log                  # last 20 events
+vs log find -n 50       # searches: query, hits, time per stage
+vs log errors --trace   # failures with tracebacks
+vs doctor               # backup age, index lag per repo, latency, errors, benchmarks
+```
+
+`logs/events.jsonl` rotates at 5 MB (4 files), `logs/query/YYYY-MM.jsonl` keeps 12
+months, Qdrant container logs are capped at 30 MB.
+
+## Schedule
+
+`vs maintain install` adds an hourly LaunchAgent that runs only what is due: code
+sync every 3 h, backup daily, `vs impact` and docs refresh weekly, log cleanup
+monthly. The Cursor `stop` hook also re-indexes the repos the agent has just edited,
+so uncommitted local changes are searchable. All syncs share one lock.
+
 ## Quality & hygiene
 
 ```bash
-vs eval                 # recall@5 + MRR over evalset.yaml (run after any retrieval change)
-vs eval --no-rerank     # isolate the reranker's contribution
-vs audit                # near-duplicate pairs in knowledge (monthly memory GC)
+vs eval --compare       # search quality vs the previous run (run after any search change)
+vs eval --history       # all past runs
+vs impact --weeks 12    # share of searches whose notes the agent really used
+vs audit                # near-duplicate notes
+vs audit --stale        # old temporary-state notes, paths that no longer exist
 vs sync-code            # incremental re-index of all code repos
 vs hooks-install        # git post-merge hooks → sync-code runs on every git pull
 ```
+
+### Tuning the reranker
+
+Knobs (env or `.env`): `RERANK_TOP_N`, `RERANK_DOC_CHARS`, `RERANK_WINDOW`, `RERANK_BATCH`,
+`RERANK_MODEL`. Try one: `RERANK_TOP_N=30 vs eval --label n30 --against after`.
+
+Measured 2026-12-25 on 222 cases (M3 Pro, CPU):
+
+| config | knowledge recall@5 / MRR | code+docs MRR | p50 |
+| --- | --- | --- | --- |
+| old: 40 candidates, first 1000 chars, batch 64 | 0.938 / 0.784 | 0.902 | 8.4 s |
+| no reranker | 0.960 / 0.827 | 0.897 | 0.2 s |
+| **current: 20 candidates, smart window, batch 1** | 0.972 / 0.843 | 0.906 | 2.6 s |
+
+- Reading only the first 1000 characters was worse than no reranker: long notes lost
+  facts from their second half. The smart window reads the opening plus the fragment
+  richest in query words.
+- `bge-reranker-base` scored higher on `knowledge` (MRR 0.859, 15 candidates) but only through the 15
+  stale cases, and lower on code and docs (0.824). MiniLM-L-12: 0.817.
+- CoreML fails on the jina model (onnxruntime 1.27).
+
+### Continuous improvement & performance
+
+```bash
+vs mine                 # turn real logged queries into eval candidates + find zero-hit gaps
+vs mine --append        # append the candidates straight into evalset.yaml (then tighten)
+vs warmup               # preload sparse + reranker models (also auto-warmed on MCP start)
+vs index-chats          # index Cursor chat transcripts into the `chats` collection
+vs index-chats --project foo   # only projects whose dir name contains "foo"
+```
+
+Every `qdrant_find` (MCP + CLI) is appended to `logs/query/`; `vs mine`
+aggregates it into `evalset.yaml` candidates and surfaces retrieval gaps. Chat
+transcripts are extracted (text only, secrets scrubbed) to `~/.vectorstore/chats`
+and indexed as `chats`, so the agent can recall "what did we do about X before".
 
 A Cursor `sessionStart` hook (`~/.cursor/hooks/vectorstore-context.sh`) injects
 the live collection registry + retrieval protocol into every agent session, so
 the agent always knows what memory exists. (Cursor's `beforeSubmitPrompt` event
 can only block/allow a prompt — per-prompt context injection is only supported
 on `sessionStart`.)
+
+## Security gate (`vs scan`)
+
+Walk into any repo, run one command, get a professional **PASS/FAIL** verdict on
+whether it is safe to ship — a local twin of a CI security gate. It orchestrates
+three best-in-class open-source scanners (no wheel reinvented):
+
+```bash
+vs scan                    # scan current repo (gate = fail-on high)
+vs scan ~/path/to/repo     # scan another repo
+vs scan --strict --explain # medium + WARNINGs fail too; print every finding
+vs scan --fail-on critical --json   # CI-friendly (exit 0/1/2, JSON report)
+vs scan --install          # brew/uv-install the native scanners once
+```
+
+| scanner    | catches                                             | resolution order          |
+| ---------- | --------------------------------------------------- | ------------------------- |
+| `gitleaks` | committed secrets (tokens, keys, passwords)         | binary → docker           |
+| `trivy`    | dependency CVEs (SCA) + IaC misconfig + secrets     | binary → docker           |
+| `semgrep`  | deep SAST — dangerous constructs / OWASP antipatterns | binary → `uvx` → docker |
+
+A committed secret is always a hard fail; everything else is gated by
+`--fail-on` (default `high`). Missing tools are **skipped, not failed**, so the
+command works on a fresh machine and gets deeper as you install more. Pair its
+findings with the `docs-security` collection (`tag="antipatterns"`) to explain
+*why* each finding is dangerous.
+
+## Dev knowledge base (algorithms, distributed systems, security)
+
+Beyond the DevOps/infra collections, `docs-*` now also covers software
+engineering, so Cursor can reason about application code and system design:
+
+- **`docs-algorithms`** — `cp-algorithms` (theory + use cases, incl. Dijkstra) +
+  `TheAlgorithms/{Python,TypeScript}` (reference implementations).
+- **`docs-distributed`** — `aphyr/distsys-class` (fundamentals) + etcd (Raft) +
+  CockroachDB RFCs (MVCC, distributed txns, durability) + Redis (persistence) +
+  `pingcap/awesome-database-learning` (seminal papers).
+- **`docs-security`** — OWASP Cheat Sheets + ASVS + bandit + eslint-security.
+- **`docs-typescript` / `docs-react` / `docs-python`** — language/framework docs.
+
+Populate them with `vs refresh` (see the table in `docs/README.md`). The
+ingester now understands `.mdx` (React/Next) and chunks source code on
+function/class boundaries, not blind token windows.
 
 ## Switching models
 

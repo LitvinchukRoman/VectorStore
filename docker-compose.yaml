@@ -8,6 +8,11 @@ services:
       - "6334:6334"
     volumes:
       - ./qdrant_storage:/qdrant/storage
+    logging:  # Docker keeps container logs forever by default
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       QDRANT__LOG_LEVEL: "INFO"
       QDRANT__SERVICE__ENABLE_CORS: "true"
